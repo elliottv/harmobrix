@@ -1,0 +1,292 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RAYLIB_VERSION: '6.2'
+
+jobs:
+  version:
+    name: Determine version
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - name: Compute version from tag
+        id: version
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          if [ -z "$version" ]; then
+            exit 1
+          fi
+
+          version="$(printf '%s' "$version" | tr -cs 'A-Za-z0-9._+-' '-')"
+
+          if [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            version_code=$((10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]}))
+          else
+            version_code="$GITHUB_RUN_NUMBER"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows executable
+    needs: version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake git xxd ca-certificates mingw-w64
+
+      - name: Build Windows executable
+        run: make windows
+
+      - name: Prepare artifact
+        run: |
+          mkdir -p dist
+          x86_64-w64-mingw32-strip bin/harmobrix.exe
+          cp bin/harmobrix.exe \
+            "dist/Harmobrix-${{ needs.version.outputs.version }}-windows-x86_64.exe"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux AppImage
+    needs: version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake git xxd curl ca-certificates file \
+            libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxi-dev
+
+      - name: Build static raylib
+        run: |
+          git clone --depth 1 --branch "$RAYLIB_VERSION" \
+            https://github.com/raysan5/raylib.git raylib
+          cmake -S raylib -B raylib/build-linux \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_EXAMPLES=OFF
+          cmake --build raylib/build-linux --parallel "$(nproc)"
+
+      - name: Build game
+        run: |
+          make build LIBS="-I./raylib/src -L./raylib/build-linux/raylib -lraylib -lGL -lm -lpthread -ldl -lrt -lX11"
+
+      - name: Package AppImage
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: scripts/package-appimage.sh
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+  macos:
+    name: macOS DMG
+    needs: version
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Build universal static raylib
+        run: |
+          git clone --depth 1 --branch "$RAYLIB_VERSION" \
+            https://github.com/raysan5/raylib.git raylib
+          cmake -S raylib -B raylib/build-macos \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_EXAMPLES=OFF \
+            -DCMAKE_OSX_ARCHITECTURES="x86_64;arm64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build raylib/build-macos --parallel "$(sysctl -n hw.ncpu)"
+
+      - name: Build game
+        run: |
+          make build LIBS="-arch x86_64 -arch arm64 -mmacosx-version-min=11.0 \
+            -I./raylib/src -L./raylib/build-macos/raylib -lraylib \
+            -framework OpenGL -framework Cocoa -framework IOKit \
+            -framework CoreVideo -framework Metal -framework QuartzCore"
+
+      - name: Package DMG
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: scripts/package-macos.sh
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  android:
+    name: Android APK
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake git xxd ca-certificates
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "cmake;3.30.3" \
+            "ndk;26.1.10909125"
+
+      - name: Validate signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          missing=0
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS; do
+            if [ -z "${!name}" ]; then
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Set Android version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          VERSION_CODE: ${{ needs.version.outputs.version_code }}
+        run: |
+          sed -i "s/^app\.version_name=.*/app.version_name=${VERSION}/" gradle.properties
+          sed -i "s/^app\.version_code=.*/app.version_code=${VERSION_CODE}/" gradle.properties
+
+      - name: Build release APK
+        run: make apk-release
+
+      - name: Sign release APK
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          UNSIGNED_APK="$(find raymob/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -print -quit)"
+          if [ -z "$UNSIGNED_APK" ]; then
+            exit 1
+          fi
+
+          KEYSTORE="$RUNNER_TEMP/release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+
+          mkdir -p dist
+          ALIGNED_APK="$RUNNER_TEMP/aligned.apk"
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          KEY_PASS_ARGS=()
+          if [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            KEY_PASS_ARGS=(--key-pass "env:ANDROID_KEY_PASSWORD")
+          fi
+
+          APK="dist/Harmobrix-${VERSION}-android.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+            "${KEY_PASS_ARGS[@]}" \
+            --out "$APK" \
+            "$ALIGNED_APK"
+
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: dist/*.apk
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [version, windows, linux, macos, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh dist
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Harmobrix ${{ needs.version.outputs.version }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true

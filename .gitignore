@@ -1,0 +1,11 @@
+bin/
+build/
+dist/
+.DS_Store/
+.DS_Store
+.vscode/
+raymob/
+raylib/
+raylib-windows/
+src/content/
+save.dat
